@@ -14,6 +14,7 @@ Run it:
 """
 
 import argparse
+import datetime
 import logging
 import sys
 
@@ -241,8 +242,19 @@ def results_work():
                 applied, _ = watch_moves.scan(conn)
                 if applied:
                     log.info("moves: %s announced move(s) applied", len(applied))
+                n = watch_moves.alert_stuck(conn)
+                if n:
+                    log.info("moves: phone told about %s stuck move(s)", n)
             except Exception:
                 log.exception("moves: news scan failed; will retry next run")
+            # The calendar once a day, inside this wake: TV times post late (no
+            # 2027 round had any on 11-30), and the Monday run alone would have
+            # missed any posted after Jan 4 until after A1.
+            if datetime.datetime.now(datetime.timezone.utc).hour == 6:
+                try:
+                    schedule_work()
+                except Exception:
+                    log.exception("schedule: daily refresh failed; Monday's will retry")
             return
         events = select_events(conn, target_status="live")
         if not events:

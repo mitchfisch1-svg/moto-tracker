@@ -321,6 +321,8 @@ CREATE TABLE IF NOT EXISTS rider_move_candidates (
     seen_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (article_id, rider_id)
 );
+-- When Mitch's phone was told this one is stuck (watch_moves.alert_stuck).
+ALTER TABLE rider_move_candidates ADD COLUMN IF NOT EXISTS alerted_at TIMESTAMPTZ;
 
 -- The last season a rider raced, once he has announced his retirement. Set by
 -- scripts/apply_announced_moves.py from an announcement; NULL for everyone

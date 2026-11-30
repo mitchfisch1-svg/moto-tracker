@@ -148,3 +148,56 @@ def test_leaving_is_recorded_when_there_is_no_later_season():
     conn = FakeConn()
     assert record_left(conn, 96, datetime.date(2026, 10, 23), "url")
     assert conn.wrote
+
+
+def test_a_class_is_read_off_the_bike_and_not_off_a_price():
+    from src.pipeline.watch_moves import class_named
+    assert class_named("Official Announcement: Chase Sexton Joins Quad Lock Honda",
+                       "Chase Sexton will return to Honda aboard the all-new CRF450R") == "450"
+    assert class_named("Team X Signs Rider Y", "for the new-look 250cc program") == "250"
+    assert class_named("Team X Signs Rider Y", "with a $2,450 bonus") is None
+    assert class_named("Chase Sexton Signs with Quad Lock Honda for 2027",
+                       "where he captured two 250SX titles and the 2023 450SX Championship") is None
+
+
+def test_a_deal_landed_or_a_team_joined_is_a_signing():
+    from src.pipeline.watch_moves import _TEAM_ALIASES
+    teams = {"phoenix racing honda": "Phoenix Racing Honda", **_TEAM_ALIASES}
+    assert classify("Jalek Swoll Lands Multi-Year Deal with Phoenix Racing Honda", "",
+                    teams) == ("signing", "Phoenix Racing Honda")
+    assert classify("Jalek Swoll on being back and joining Phoenix Honda", "",
+                    teams) == ("signing", "Phoenix Racing Honda")
+    assert classify("Lux Turner lands on the podium in Australia", "", teams)[0] is None
+
+
+def test_the_class_any_report_names_goes_in():
+    applied, _ = scan_of(
+        (1, 1, "Chase Sexton Signs New Deal with Quad Lock Honda", "", "u1"),
+        (2, 2, "Official Announcement: Chase Sexton Joins Quad Lock Honda",
+         "Sexton will return to Honda aboard the all-new CRF450R", "u2"))
+    assert [(a[0], a[1], a[2]) for a in applied] == [(96, "450", "Quad Lock Honda")]
+
+
+def test_a_stuck_signing_reaches_the_phone_once(monkeypatch):
+    import src.pipeline.watch_moves as wm
+    sent = []
+
+    class Ok:
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setenv("NTFY_TOPIC", "topic")
+    monkeypatch.setattr(wm.requests, "post", lambda url, **kw: sent.append(kw["data"]) or Ok())
+    conn = FakeConn()
+    conn.answers = {"alerted_at IS NULL": [
+        (1, "Jalek Swoll", "Official: Jalek Swoll Joins Phoenix Racing Honda"),
+        (2, "Jalek Swoll", "Jalek Swoll Lands Multi-Year Deal")], **conn.answers}
+    assert wm.alert_stuck(conn) == 1
+    assert len(sent) == 1 and b"Jalek Swoll: Official" in sent[0]
+    assert conn.wrote                      # marked, so never sent again
+
+
+def test_a_local_run_sends_nothing(monkeypatch):
+    from src.pipeline.watch_moves import alert_stuck
+    monkeypatch.delenv("NTFY_TOPIC", raising=False)
+    assert alert_stuck(FakeConn()) == 0

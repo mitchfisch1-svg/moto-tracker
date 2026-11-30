@@ -39,6 +39,8 @@ jobs:
         continue-on-error: true
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          # A signing the moves watcher can't apply goes to Mitch's phone.
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
 
       # Fire any due push notifications. Last so it sees this run's new news and
       # results; a failure here shouldn't mask the ingest steps above.

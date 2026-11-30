@@ -38,9 +38,12 @@ rider_move_candidates, so the pending ones can be reviewed:
 import argparse
 import datetime
 import logging
+import os
 import re
 import sys
 from collections import defaultdict
+
+import requests
 
 from ..adapters.results_html import manufacturer_from_team
 from ..db import get_connection
@@ -52,9 +55,11 @@ log = logging.getLogger("moto.moves")
 WINDOW_DAYS = 45
 MIN_OUTLETS = 2
 
-_SIGN = re.compile(r"\b(signs?|signed|signing|joins?|joined|inks?|inked|"
+_SIGN = re.compile(r"\b(signs?|signed|signing|joins?|joined|joining|inks?|inked|"
                    r"re-?signs?|re-?signed|extends?|extension|returns? to|"
-                   r"moves? to|headed to)\b", re.I)
+                   r"moves? to|headed to|"
+                   # "Jalek Swoll Lands Multi-Year Deal with Phoenix Racing Honda"
+                   r"lands? (?:an? )?(?:[\w-]+ ){0,2}(?:deal|contract|ride))\b", re.I)
 _LEAVE = re.compile(r"\b(parts? ways|part ways|leav(es|ing)|depart(s|ure|ing)?|"
                     r"retire(s|d|ment)?|retiring|not return(ing)?|free agents?|"
                     r"without a ride)\b", re.I)
@@ -94,7 +99,15 @@ _TEAM_ALIASES = {
     "hep motorsports suzuki": "Pipes Motorsports Group Suzuki",
     "pipes motorsports": "Pipes Motorsports Group Suzuki",
     "pmg suzuki": "AWM Fulfillment PMG Suzuki",
+    # 11-12 to 11-30: Swoll's and Temmerman's signings sat unapplied; the press
+    # said "Phoenix Honda", and BarX moves to Husqvarna for 2027.
+    "phoenix honda": "Phoenix Racing Honda",
+    "barx husqvarna": "Toyota Redlands BarX Husqvarna",
 }
+
+# A pending signing this old, for a rider with no team yet for that season,
+# goes to Mitch's phone: nothing said so for Swoll's and Temmerman's.
+STUCK_HOURS = 24
 
 
 def _key(text):
@@ -134,18 +147,23 @@ def _team_in(text, teams):
     return best[1] if best else None
 
 
+# A class, or the bike that says it: Sexton's release named only the "all-new
+# CRF450R", Temmerman's a "250cc program". Not part of a number ("$2,450").
+_CLASS = re.compile(r"(?<![\d,.])(450|250)(?=\b|sx|mx|cc|r\b|f\b)", re.I)
+
+
 def class_named(title, summary):
     """The class an article says a rider will race, or None. The headline
     decides; a summary only if it names one class and not as a past title:
     "former 250SX East Champion" is what Colt Nichols was, on a YZ450 now."""
-    m = re.search(r"(450|250)(?=\b|sx|mx)", title or "", re.I)
+    m = _CLASS.search(title or "")
     if m:
         return m.group(1)
     found = set()
-    for m in re.finditer(r"(450|250)(?=\b|sx|mx)", summary or "", re.I):
+    for m in _CLASS.finditer(summary or ""):
         around = (summary[max(0, m.start() - 20):m.start()]
                   + summary[m.end():m.end() + 30]).lower()
-        if "champ" in around or "former" in around or "rookie" in around:
+        if any(w in around for w in ("champ", "former", "rookie", "title")):
             continue
         found.add(m.group(1))
     return found.pop() if len(found) == 1 else None
@@ -233,9 +251,14 @@ def scan(conn, today=None, dry_run=False):
     # joining the same team.
     outlets = defaultdict(set)
     steps = defaultdict(set)      # rider -> outlets reporting a step up to 450
-    for aid, rid, kind, team, _c, src, _t, _u in found:
+    # The class any report of the move names, if they agree: Racer X's "Signs
+    # New Deal" named none for Sexton, the team's release said CRF450R.
+    said = defaultdict(set)
+    for aid, rid, kind, team, cls, src, _t, _u in found:
         if kind == "signing" and team:
             outlets[(rid, team)].add(src)
+            if cls:
+                said[(rid, team)].add(cls)
         if kind == "class":
             steps[rid].add(src)
     applied, decided, classed = [], [], []
@@ -253,7 +276,9 @@ def scan(conn, today=None, dry_run=False):
             if rid not in {c[0] for c in classed}:
                 classed.append((rid, title, url))
         elif status == "applied" and (rid, team) not in {(a[0], a[2]) for a in applied}:
-            applied.append((rid, cls, team, title, url))
+            classes = said[(rid, team)]
+            applied.append((rid, next(iter(classes)) if len(classes) == 1 else None,
+                            team, title, url))
 
     # Only riders with no team yet for that season. A second move, or one that
     # disagrees with a move already recorded (by hand, from an entry list or
@@ -329,6 +354,49 @@ def record_left(conn, rider_id, on, source):
         row = cur.fetchone()
     conn.commit()
     return row
+
+
+def stuck(conn):
+    """Signings and step-ups still pending a day after first seen, never sent,
+    for riders with no team recorded for that season."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT c.id, r.full_name, a.title
+            FROM rider_move_candidates c
+            JOIN riders r ON r.id = c.rider_id
+            JOIN news_articles a ON a.id = c.article_id
+            WHERE c.status = 'pending' AND c.kind IN ('signing', 'class')
+              AND c.alerted_at IS NULL
+              AND c.seen_at < now() - make_interval(hours => %s)
+              AND NOT EXISTS (SELECT 1 FROM rider_seasons rs
+                              WHERE rs.rider_id = c.rider_id AND rs.year = c.season
+                                AND rs.team IS NOT NULL)
+            ORDER BY c.seen_at
+            """, (STUCK_HOURS,))
+        return cur.fetchall()
+
+
+def alert_stuck(conn):
+    """One phone alert for whatever is stuck, then never again for those
+    headlines. Quiet without NTFY_TOPIC (a local run). Returns riders sent."""
+    topic = os.environ.get("NTFY_TOPIC")
+    rows = stuck(conn) if topic else []
+    if not rows:
+        return 0
+    first = {}
+    for _id, name, title in rows:
+        first.setdefault(name, title)
+    body = "\n".join(f"{n}: {t}" for n, t in first.items())[:1100]
+    requests.post(f"https://ntfy.sh/{topic}", timeout=20,
+                  data=(body + "\n\nAsk Claude to check the pending moves.").encode(),
+                  headers={"Title": "MXT: a move needs a look", "Tags": "mag"}
+                  ).raise_for_status()
+    with conn.cursor() as cur:
+        cur.execute("UPDATE rider_move_candidates SET alerted_at = now() WHERE id = ANY(%s)",
+                    ([r[0] for r in rows],))
+    conn.commit()
+    return len(first)
 
 
 def clear_left(conn, rider_id):

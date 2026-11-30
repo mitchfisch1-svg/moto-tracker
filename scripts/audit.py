@@ -471,6 +471,39 @@ def _left_team_not_served(cur, http):
     return bad
 
 
+@check("a round two days out has its TV times",
+       "on 11-30 no 2027 round had any yet, and the calendar refreshed weekly: "
+       "times posted after Jan 4 would have reached the app after A1")
+def _tv_times(cur, _http):
+    cur.execute(
+        """
+        SELECT venue, event_date FROM events
+        WHERE status <> 'final' AND broadcast IS NULL
+          AND event_date BETWEEN current_date AND current_date + 2
+        """)
+    return [f"{v} on {d:%m-%d} has no TV times yet (the calendar refreshes daily at 06 UTC)"
+            for v, d in cur.fetchall()]
+
+
+@check("a season's first round has its entry list two days out",
+       "the entry list is the first official word on next season's teams and "
+       "classes, and nothing said when the sync found none")
+def _first_entry_list(cur, _http):
+    cur.execute(
+        """
+        SELECT s.abbrev, se.year, e.venue, e.event_date FROM events e
+        JOIN seasons se ON se.id = e.season_id
+        JOIN series  s  ON s.id  = se.series_id
+        WHERE e.status <> 'final'
+          AND e.event_date BETWEEN current_date AND current_date + 2
+          AND NOT EXISTS (SELECT 1 FROM rider_entries re
+                          WHERE re.year = se.year AND re.series = s.abbrev)
+        """)
+    return [f"no {y} {a} entries recorded before {v} on {d:%m-%d} "
+            "(src/pipeline/sync_entry_lists.py runs hourly in pulse)"
+            for a, y, v, d in cur.fetchall()]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db-only", action="store_true", help="skip HTTP checks")
