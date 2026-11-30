@@ -497,6 +497,32 @@ def _makes_list_every_rider(_cur, http):
     return bad[:15]
 
 
+_MAKE_WORDS = re.compile(r"yamaha|honda|ktm|kawasaki|suzuki|husqvarna|gas ?gas|ducati|"
+                         r"triumph|beta|racing|factory|team")
+
+
+@check("next season's riders on one team are on one make",
+       "BarX and AEO moved to Husqvarna for 2027, and Lux Turner and Carson "
+       "Mumford were still listed on the 2026 bikes after the team news")
+def _one_make_per_team(cur, _http):
+    # Announced deals only: once riders race, privateer programmes ("The
+    # McGinley Clinic Privateer Support Program") rightly carry five makes.
+    cur.execute(
+        """
+        SELECT r.full_name, rs.team, rs.manufacturer FROM rider_seasons rs
+        JOIN riders r ON r.id = rs.rider_id
+        WHERE rs.year = (SELECT max(year) FROM rider_seasons) AND rs.source = 'news'
+          AND rs.team IS NOT NULL AND rs.manufacturer IS NOT NULL
+        """)
+    teams = {}
+    for name, team, make in cur.fetchall():
+        key = re.sub(r"[^a-z]", "", _MAKE_WORDS.sub("", team.lower()))
+        if key:
+            teams.setdefault(key, {}).setdefault(make, []).append(name)
+    return ["; ".join(f"{m}: {', '.join(sorted(n))}" for m, n in sorted(makes.items()))
+            for makes in teams.values() if len(makes) > 1]
+
+
 @check("a round two days out has its TV times",
        "on 11-30 no 2027 round had any yet, and the calendar refreshed weekly: "
        "times posted after Jan 4 would have reached the app after A1")

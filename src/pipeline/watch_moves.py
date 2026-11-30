@@ -103,6 +103,9 @@ _TEAM_ALIASES = {
     # said "Phoenix Honda", and BarX moves to Husqvarna for 2027.
     "phoenix honda": "Phoenix Racing Honda",
     "barx husqvarna": "Toyota Redlands BarX Husqvarna",
+    # AEO moved from KTM to Husqvarna for 2027; MX Vice says "AEO Husqvarna".
+    "aeo husqvarna": "AEO Powersports Husqvarna Racing",
+    "aeo powersports husqvarna": "AEO Powersports Husqvarna Racing",
 }
 
 # A pending signing this old, for a rider with no team yet for that season,

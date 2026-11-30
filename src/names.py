@@ -73,6 +73,10 @@ def _is_shouted(s: str) -> bool:
     return bool(ascii_letters) and all(c.isupper() for c in ascii_letters)
 
 
+# Leading initials, dotted or spaced: "R.J. HAMPSHIRE", "R J Hampshire".
+_INITIALS = re.compile(r"^(?:(?:[A-Za-z]\.\s*){2,}|(?:[A-Za-z]\s+){2,})(?=\S)")
+
+
 def titlecase_name(raw):
     """Title-case a SHOUTED name without wrecking suffixes and Mc- prefixes.
 
@@ -80,6 +84,10 @@ def titlecase_name(raw):
     .title() gets the ordinary cases right and the interesting ones wrong:
     "III" -> "Iii", "MCGRATH" -> "Mcgrath". A name that already carries mixed
     case is left alone — the source knew what it meant.
+
+    Except its leading initials, closed up as the riders' teams write them:
+    "RJ Hampshire" was "R J Hampshire" on every list and "R.J. Hampshire" on
+    the boards (Mitch, 11-30).
     """
     if not raw:
         return raw
@@ -89,6 +97,9 @@ def titlecase_name(raw):
     tag = re.search(r"\s*\((EAST|WEST)\)$", s, re.I)
     if tag:
         return f"{titlecase_name(s[:tag.start()])} ({tag.group(1).title()})"
+    lead = _INITIALS.match(s)
+    if lead:
+        return f"{re.sub(r'[^A-Za-z]', '', lead.group()).upper()} {titlecase_name(s[lead.end():])}"
     if not _is_shouted(s):
         return s
     out = []

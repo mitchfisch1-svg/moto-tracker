@@ -34,8 +34,9 @@ def test_a_shouted_name_is_re_cased(shouted, expected):
 def test_a_name_that_already_has_case_is_left_alone():
     """Mixed case means the source knew what it meant — don't second-guess it."""
     assert titlecase_name("Jett Lawrence") == "Jett Lawrence"
-    assert titlecase_name("R.J. Hampshire") == "R.J. Hampshire"
     assert titlecase_name("Cornelius Tøndel") == "Cornelius Tøndel"
+    # Only its initials close up (11-30): see test_initials_close_up_however_they_arrive.
+    assert titlecase_name("R.J. Hampshire") == "RJ Hampshire"
 
 
 def test_empty_input_survives():
@@ -111,3 +112,20 @@ def test_two_letter_initials_stay_capitals():
 
 def test_a_known_surname_keeps_its_own_capitals():
     assert titlecase_name("RYDER DIFRANCESCO") == "Ryder DiFrancesco"
+
+
+@pytest.mark.parametrize("raw", ["R J HAMPSHIRE", "R.J. HAMPSHIRE", "R.J. Hampshire",
+                                 "R J Hampshire", "R. J. Hampshire", "RJ HAMPSHIRE"])
+def test_initials_close_up_however_they_arrive(raw):
+    """Every list said "R J Hampshire" and every board "R.J. Hampshire";
+    his team, the series and the press write RJ."""
+    assert titlecase_name(raw) == "RJ Hampshire"
+
+
+def test_closed_initials_with_a_vowel_stay_capitals():
+    assert titlecase_name("A.J. CATANZARO") == "AJ Catanzaro"
+
+
+def test_one_initial_is_not_a_run():
+    assert titlecase_name("L MCGRATH") == "L McGrath"
+    assert titlecase_name("TY MASTERPOOL") == "Ty Masterpool"
