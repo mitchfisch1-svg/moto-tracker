@@ -471,6 +471,32 @@ def _left_team_not_served(cur, http):
     return bad
 
 
+@check("every rider on a class table is under his make on the Makes view",
+       "a make spelled two ways ('GASGAS', 'GasGas') or missing from the "
+       "series' table would drop its riders from the view without a sound")
+def _makes_list_every_rider(_cur, http):
+    if not http:
+        return []
+    classes = {"SX": ("450", "250 East", "250 West"), "MX": ("450", "250", "WMX"),
+               "SMX": ("450", "250")}
+    bad = []
+    for ser, clss in classes.items():
+        makes = requests.get(f"{API}/standings/manufacturers", params={"series": ser},
+                             headers=UA, timeout=90).json()
+        placed = {(r["class"], r["rider_id"]) for sec in makes for m in sec["rows"]
+                  for r in m.get("riders") or []}
+        for cls in clss:
+            rows = requests.get(f"{API}/standings", params={"series": ser, "class": cls},
+                                headers=UA, timeout=90)
+            if rows.status_code != 200:
+                continue          # a table the site can't give us: its own checks say so
+            for r in rows.json():
+                if r.get("manufacturer") and (cls, r["rider_id"]) not in placed:
+                    bad.append(f"{ser} {cls} P{r['position']} {r['full_name']} "
+                               f"({r['manufacturer']}) is under no make")
+    return bad[:15]
+
+
 @check("a round two days out has its TV times",
        "on 11-30 no 2027 round had any yet, and the calendar refreshed weekly: "
        "times posted after Jan 4 would have reached the app after A1")

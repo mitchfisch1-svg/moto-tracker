@@ -1020,12 +1020,42 @@ def _official_mfr_standings(series: str, year: int, sid: int):
     return payload
 
 
+# The classes each series' Standings tab shows (App.js CLASSES).
+_TAB_CLASSES = {"SX": ("450", "250 East", "250 West"), "MX": ("450", "250", "WMX"),
+                "SMX": ("450", "250")}
+
+
 @app.get("/standings/manufacturers")
 def manufacturer_standings(series: str, year: int | None = None):
+    """The manufacturers' championship, each make with its riders: everyone on
+    that season's class tables, under the bike the table lists him on, by class
+    and position. Mitch, 11-30: "see each rider grouped by manufacturer"."""
+    year = year or _current_year()
+    tables = _mfr_tables(series, year)
+    by_make = {}
+    for cls in _TAB_CLASSES.get(series.upper(), ()):
+        try:
+            rows = standings(series, cls, year)
+        except HTTPException:     # SMX's table is read off the results site
+            continue
+        for r in rows:
+            if r.get("manufacturer"):
+                by_make.setdefault(r["manufacturer"].lower(), []).append({
+                    "rider_id": r["rider_id"], "full_name": r["full_name"],
+                    "number": r.get("number"), "class": cls,
+                    "position": r["position"], "points": r["points"]})
+    for sec in tables:
+        for m in sec["rows"]:
+            # A per-class table (older seasons) lists that class's riders only.
+            m["riders"] = [r for r in by_make.get((m["manufacturer"] or "").lower(), [])
+                           if sec["class"] == "all" or r["class"].split()[0] == sec["class"]]
+    return tables
+
+
+def _mfr_tables(series, year):
     """The manufacturers' championship: the series' published table where we
     know it (see _table_id), else computed the old way — in each scoring
     session a make scores its best finisher's points — per class."""
-    year = year or _current_year()
     sid = _table_id(year, f"{series.upper()} MFR")
     if sid:
         official = _official_mfr_standings(series.upper(), year, sid)
