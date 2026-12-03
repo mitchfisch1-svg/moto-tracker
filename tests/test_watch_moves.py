@@ -200,4 +200,5 @@ def test_a_stuck_signing_reaches_the_phone_once(monkeypatch):
 def test_a_local_run_sends_nothing(monkeypatch):
     from src.pipeline.watch_moves import alert_stuck
     monkeypatch.delenv("NTFY_TOPIC", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)     # set when GitHub runs this
     assert alert_stuck(FakeConn()) == 0
