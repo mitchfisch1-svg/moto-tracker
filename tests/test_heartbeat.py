@@ -1,0 +1,179 @@
+"""The server keeps the pipelines' time (src/heartbeat.py), one runner at a time
+(scheduler.run_job), and says so when it cannot reach a phone.
+
+    python -m pytest tests/ -q
+"""
+
+import pathlib
+import sys
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from src import heartbeat, scheduler  # noqa: E402
+from src.pipeline import watch_moves  # noqa: E402
+
+HOUR = 3600
+T0 = 1_000 * HOUR + heartbeat.HOURLY_AT_S       # the start of an hourly pass
+
+
+def test_every_job_runs_once_an_hour_on_a_quiet_day():
+    last = {}
+    ran = []
+    for now in range(T0, T0 + 24 * HOUR, heartbeat.TICK_S):
+        for job in heartbeat.due(now, last, racing=False):
+            last[job] = now
+            ran.append(job)
+    assert {j: ran.count(j) for j in set(ran)} == {"news": 24, "results": 24, "audit": 24}
+
+
+def test_a_restart_runs_everything_straight_away_in_order():
+    assert heartbeat.due(T0 + 1800, {}, racing=False) == ["news", "results", "audit"]
+
+
+def test_race_day_reads_results_every_five_minutes_and_never_audits():
+    last = {}
+    ran = []
+    for now in range(T0, T0 + 6 * HOUR, heartbeat.TICK_S):
+        for job in heartbeat.due(now, last, racing=True):
+            last[job] = now
+            ran.append(job)
+    assert ran.count("results") == 72 and ran.count("news") == 6 and "audit" not in ran
+
+
+def test_results_is_never_listed_twice_in_one_pass():
+    last = {"news": T0 - HOUR, "results": T0 - HOUR, "audit": T0 - HOUR}
+    assert heartbeat.due(T0, last, racing=True) == ["news", "results"]
+
+
+def test_a_job_is_skipped_when_memory_is_short(monkeypatch):
+    started = []
+    monkeypatch.setattr(heartbeat, "free_mb", lambda: 40)
+    monkeypatch.setattr(heartbeat.subprocess, "run", lambda *a, **k: started.append(a))
+    assert heartbeat.run("results") is False and started == []
+
+
+def test_a_job_that_hangs_is_stopped_and_does_not_raise(monkeypatch):
+    def hang(*a, **k):
+        raise heartbeat.subprocess.TimeoutExpired("x", k["timeout"])
+    monkeypatch.setattr(heartbeat, "free_mb", lambda: None)
+    monkeypatch.setattr(heartbeat.subprocess, "run", hang)
+    assert heartbeat.run("news") is False
+
+
+def test_the_loop_survives_anything_a_pass_throws(monkeypatch):
+    class Stop(BaseException):
+        pass
+
+    naps = []
+
+    def nap(seconds):
+        naps.append(seconds)
+        if len(naps) > 4:
+            raise Stop
+
+    def broken():
+        raise RuntimeError("no database")
+
+    monkeypatch.setattr(heartbeat.time, "sleep", nap)
+    with pytest.raises(Stop):
+        heartbeat.loop(broken, lambda: None)
+    assert naps == [heartbeat.BOOT_WAIT_S] + [heartbeat.TICK_S] * 4
+
+
+def test_it_never_starts_off_the_server(monkeypatch):
+    monkeypatch.delenv("RENDER", raising=False)
+    assert heartbeat.should_run() is False
+    monkeypatch.setenv("RENDER", "true")
+    assert heartbeat.should_run() is True
+
+
+@pytest.fixture
+def leases(monkeypatch):
+    log = []
+    monkeypatch.setattr(scheduler, "_claim", lambda job: (log.append(("claim", job)), True)[1])
+    monkeypatch.setattr(scheduler, "_release", lambda job, error=None: log.append(("release", job, error)))
+    return log
+
+
+def test_a_job_that_works_is_released_clean(leases):
+    assert scheduler.run_job("news", lambda: None) is True
+    assert leases == [("claim", "news"), ("release", "news", None)]
+
+
+def test_a_job_that_fails_is_released_with_why_and_still_fails(leases):
+    with pytest.raises(ValueError):
+        scheduler.run_job("news", lambda: (_ for _ in ()).throw(ValueError("bad feed")))
+    assert leases[-1] == ("release", "news", "ValueError: bad feed")
+
+
+def test_a_job_another_runner_has_is_left_alone(monkeypatch):
+    monkeypatch.setattr(scheduler, "_claim", lambda job: False)
+    monkeypatch.setattr(scheduler, "_release", lambda *a, **k: pytest.fail("not ours to release"))
+    assert scheduler.run_job("results", lambda: pytest.fail("ran anyway")) is False
+
+
+class Conn:
+    """Just enough of a connection for a quiet day's results_work."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def rollback(self):
+        pass
+
+
+@pytest.fixture
+def quiet_day(monkeypatch):
+    ran = []
+    monkeypatch.setattr(scheduler, "_discover_tables", lambda: False)
+    monkeypatch.setattr(scheduler, "get_connection", Conn)
+    monkeypatch.setattr(scheduler, "update_event_statuses", lambda conn: 0)
+    monkeypatch.setattr(scheduler, "_catch_up_missed_rounds", lambda conn: None)
+    monkeypatch.setattr(scheduler.sync_entry_lists, "sync", lambda conn: 0)
+    monkeypatch.setattr(scheduler.watch_moves, "scan", lambda conn: ([], []))
+    monkeypatch.setattr(scheduler.watch_moves, "alert_stuck", lambda conn: ran.append("alert") or 0)
+    monkeypatch.setattr(scheduler, "hours_since_ok", lambda conn, job: 1.0)
+    monkeypatch.setattr(scheduler, "run_job", lambda job, work: ran.append(job))
+    return ran
+
+
+@pytest.mark.parametrize("hours,reads", [(None, True), (20.0, True), (25.0, True), (19.9, False), (1.0, False)])
+def test_the_calendar_is_read_by_its_age_not_by_the_clock(quiet_day, monkeypatch, hours, reads):
+    """"In the 06:00 hour" came true on five days out of thirty."""
+    monkeypatch.setattr(scheduler, "hours_since_ok", lambda conn, job: hours)
+    scheduler.results_work()
+    assert ("schedule" in quiet_day) is reads
+
+
+def test_a_failed_news_scan_does_not_stop_the_alert(quiet_day, monkeypatch):
+    def boom(conn):
+        raise RuntimeError("scan")
+    monkeypatch.setattr(scheduler.watch_moves, "scan", boom)
+    scheduler.results_work()
+    assert "alert" in quiet_day
+
+
+def test_an_alert_that_cannot_be_sent_marks_the_github_run(quiet_day, monkeypatch, capsys):
+    def boom(conn):
+        raise RuntimeError("https://ntfy.sh/secret-topic refused")
+    monkeypatch.setattr(scheduler.watch_moves, "alert_stuck", boom)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    scheduler.results_work()
+    out = capsys.readouterr().out
+    assert "::warning::" in out and "secret-topic" not in out
+
+
+def test_no_topic_is_an_error_on_github_and_quiet_elsewhere(monkeypatch):
+    monkeypatch.delenv("NTFY_TOPIC", raising=False)
+    monkeypatch.setattr(watch_moves, "stuck", lambda conn: [(1, "A Rider", "Title")])
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    with pytest.raises(RuntimeError):
+        watch_moves.alert_stuck(None)
+    monkeypatch.delenv("GITHUB_ACTIONS")
+    assert watch_moves.alert_stuck(None) == 0

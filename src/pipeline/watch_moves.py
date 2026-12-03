@@ -382,10 +382,16 @@ def stuck(conn):
 
 def alert_stuck(conn):
     """One phone alert for whatever is stuck, then never again for those
-    headlines. Quiet without NTFY_TOPIC (a local run). Returns riders sent."""
-    topic = os.environ.get("NTFY_TOPIC")
-    rows = stuck(conn) if topic else []
+    headlines. Without NTFY_TOPIC nothing is sent or marked, so a runner that
+    has it still can; on GitHub that is an error. Returns riders sent."""
+    rows = stuck(conn)
     if not rows:
+        return 0
+    # strip(): a pasted secret with a stray newline broke DATABASE_URL once.
+    topic = (os.environ.get("NTFY_TOPIC") or "").strip()
+    if not topic:
+        if os.environ.get("GITHUB_ACTIONS"):
+            raise RuntimeError("NTFY_TOPIC is not set")
         return 0
     first = {}
     for _id, name, title in rows:

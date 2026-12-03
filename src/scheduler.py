@@ -14,13 +14,12 @@ Run it:
 """
 
 import argparse
-import datetime
 import logging
+import os
+import subprocess
 import sys
 
-from apscheduler.schedulers.blocking import BlockingScheduler
-from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.interval import IntervalTrigger
+import requests
 
 from .adapters.news_rss import NewsRSSAdapter
 from .adapters.results_html import ResultsHTMLAdapter
@@ -41,6 +40,8 @@ log = logging.getLogger("moto.scheduler")
 
 # How long an event is considered "live" after its start time.
 EVENT_WINDOW_HOURS = 6
+# The calendar (dates, venues, TV times) is re-read when it is this old.
+CALENDAR_EVERY_H = 20
 # Pro Motocross runs a two-day program in 2026 — WMX Moto 1 on Friday, Moto 2
 # on Saturday with the rest of the card — so an MX round is already under way
 # the day before its gate drop. Without this the Friday sessions never ingest:
@@ -78,6 +79,74 @@ def update_event_statuses(conn) -> int:
         )
         cur.execute("SELECT count(*) FROM events WHERE status = 'live'")
         return cur.fetchone()[0]
+
+
+# --- leases -------------------------------------------------------------------
+# The same job can be started by the server (src/heartbeat.py), by GitHub or by
+# hand. One row per job says who has it, so two never ingest the same round at
+# once, and when it last worked, so the audit can tell when nothing is running.
+LEASE_MINUTES = 10
+
+
+def runner_name():
+    return ("server" if os.environ.get("RENDER")
+            else "github" if os.environ.get("GITHUB_ACTIONS") else "local")
+
+
+def _claim(job):
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO job_runs (job) VALUES (%s) ON CONFLICT DO NOTHING", (job,))
+        cur.execute(
+            """
+            UPDATE job_runs SET started_at = now()
+            WHERE job = %s AND (started_at IS NULL
+                                OR started_at < now() - make_interval(mins => %s))
+            RETURNING job
+            """, (job, LEASE_MINUTES))
+        return cur.fetchone() is not None
+
+
+def _release(job, error=None):
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE job_runs SET started_at = NULL,
+                last_ok    = CASE WHEN %s::text IS NULL THEN now() ELSE last_ok END,
+                last_by    = CASE WHEN %s::text IS NULL THEN %s ELSE last_by END,
+                last_error = %s
+            WHERE job = %s
+            """, (error, error, runner_name(), error, job))
+
+
+def run_job(job, work):
+    """Run `work` unless another runner already has this job."""
+    if not _claim(job):
+        log.info("%s: another runner has it; skipping", job)
+        return False
+    try:
+        work()
+    except BaseException as e:
+        _release(job, f"{type(e).__name__}: {e}"[:300])
+        raise
+    _release(job)
+    return True
+
+
+def hours_since_ok(conn, job):
+    """Hours since this job last worked, or None if it never has."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT extract(epoch FROM now() - last_ok) / 3600 FROM job_runs "
+                    "WHERE job = %s AND last_ok IS NOT NULL", (job,))
+        row = cur.fetchone()
+    return float(row[0]) if row else None
+
+
+def warn(message):
+    """A problem a person should see. On GitHub this also marks the run, which
+    can be read from outside; a line in the log cannot."""
+    log.warning(message)
+    if os.environ.get("GITHUB_ACTIONS"):
+        print(f"::warning::{message}", flush=True)
 
 
 # --- job work (raises on failure) -------------------------------------------
@@ -242,19 +311,27 @@ def results_work():
                 applied, _ = watch_moves.scan(conn)
                 if applied:
                     log.info("moves: %s announced move(s) applied", len(applied))
+            except Exception:
+                conn.rollback()
+                log.exception("moves: news scan failed; will retry next run")
+            # On its own, so a failed scan cannot hide it, and loud: it never
+            # fired once in its first two days and nothing said so.
+            try:
                 n = watch_moves.alert_stuck(conn)
                 if n:
                     log.info("moves: phone told about %s stuck move(s)", n)
-            except Exception:
-                log.exception("moves: news scan failed; will retry next run")
-            # The calendar once a day, inside this wake: TV times post late (no
-            # 2027 round had any on 11-30), and the Monday run alone would have
-            # missed any posted after Jan 4 until after A1.
-            if datetime.datetime.now(datetime.timezone.utc).hour == 6:
+            except Exception as e:
+                conn.rollback()
+                warn(f"moves: could not send the stuck-move alert ({type(e).__name__})")
+            # The calendar once a day: TV times post late (no 2027 round had
+            # any on 11-30). By time since it last worked, not by the clock:
+            # "in the 06:00 hour" hit five days out of thirty.
+            hours = hours_since_ok(conn, "schedule")
+            if hours is None or hours >= CALENDAR_EVERY_H:
                 try:
-                    schedule_work()
+                    run_job("schedule", schedule_work)
                 except Exception:
-                    log.exception("schedule: daily refresh failed; Monday's will retry")
+                    log.exception("schedule: daily refresh failed; will retry next run")
             return
         events = select_events(conn, target_status="live")
         if not events:
@@ -285,6 +362,32 @@ def results_work():
             recompute_standings(conn, season_id=sid)
         _overlay_official(conn)
         log.info("results: done")
+
+
+def audit_work():
+    """The production checks, from the server, on time. GitHub's own audit job
+    runs a few times a day and watches this one from outside."""
+    proc = subprocess.run([sys.executable, "scripts/audit.py"], capture_output=True, text=True)
+    print(proc.stdout, flush=True)
+    failed = [ln for ln in proc.stdout.splitlines() if ln.startswith(("FAIL", "        - "))]
+    if proc.returncode == 0:
+        return
+    message = "\n".join(failed)[:1100] or "The audit itself failed to run."
+    topic = (os.environ.get("NTFY_TOPIC") or "").strip()
+    with get_connection() as conn, conn.cursor() as cur:
+        # Told once, then every six hours while it stays failed.
+        cur.execute("SELECT alerted_at IS NULL OR alerted_at < now() - interval '6 hours' "
+                    "OR last_error IS NULL FROM job_runs WHERE job = 'audit'")
+        row = cur.fetchone()
+        if topic and (row is None or row[0]):
+            try:
+                requests.post(f"https://ntfy.sh/{topic}", data=message.encode(), timeout=20,
+                              headers={"Title": "MXT data check failed", "Priority": "high",
+                                       "Tags": "warning"}).raise_for_status()
+                cur.execute("UPDATE job_runs SET alerted_at = now() WHERE job = 'audit'")
+            except requests.RequestException as e:       # its text holds the topic
+                warn(f"audit: could not reach the phone ({type(e).__name__})")
+    raise RuntimeError(message.splitlines()[0])
 
 
 # --- scheduler wrappers (catch + log so one bad run doesn't kill the loop) ---
@@ -330,20 +433,28 @@ def main():
         "--once", action="store_true", help="run each job once and exit"
     )
     ap.add_argument(
-        "--job", choices=["schedule", "news", "results", "notify"],
+        "--job", choices=["schedule", "news", "results", "notify", "audit"],
         help="run a single job once and exit (used by scheduled CI jobs)",
     )
     args = ap.parse_args()
 
     if args.job:
-        # CI mode: let exceptions propagate so a broken run shows up red.
-        {"schedule": schedule_work, "news": news_work, "results": results_work,
-         "notify": notify_work}[args.job]()
+        # One job and exit: let exceptions propagate so a broken run shows red.
+        if args.job == "notify":
+            notify_work()          # has its own lock
+            return
+        run_job(args.job, {"schedule": schedule_work, "news": news_work,
+                           "results": results_work, "audit": audit_work}[args.job])
         return
 
     if args.once:
         run_once()
         return
+
+    # Only for running the whole thing on a laptop: the server does not need it.
+    from apscheduler.schedulers.blocking import BlockingScheduler
+    from apscheduler.triggers.cron import CronTrigger
+    from apscheduler.triggers.interval import IntervalTrigger
 
     scheduler = BlockingScheduler(timezone="UTC")
     scheduler.add_job(job_schedule, CronTrigger(day_of_week="mon", hour=6),

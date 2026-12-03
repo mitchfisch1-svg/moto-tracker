@@ -321,6 +321,16 @@ CREATE TABLE IF NOT EXISTS rider_move_candidates (
     seen_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (article_id, rider_id)
 );
+-- One row per pipeline: who is running it, and when it last worked. See
+-- scheduler.run_job and src/heartbeat.py.
+CREATE TABLE IF NOT EXISTS job_runs (
+    job        TEXT PRIMARY KEY,
+    started_at TIMESTAMPTZ,          -- set while a runner has it
+    last_ok    TIMESTAMPTZ,
+    last_by    TEXT,                 -- server, github or local
+    last_error TEXT,                 -- NULL once it works again
+    alerted_at TIMESTAMPTZ
+);
 -- When Mitch's phone was told this one is stuck (watch_moves.alert_stuck).
 ALTER TABLE rider_move_candidates ADD COLUMN IF NOT EXISTS alerted_at TIMESTAMPTZ;
 

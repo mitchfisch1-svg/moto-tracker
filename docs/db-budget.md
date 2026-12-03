@@ -1,5 +1,9 @@
 # Database compute budget
 
+> **Update 2026-12-02:** the server now keeps the pipelines' time (src/heartbeat.py), because GitHub ran the
+> "hourly" jobs only 2-4 times a day. News, results and the audit really do run hourly now: about 20 more
+> wakes a day, roughly $2 a month at Launch prices. GitHub's jobs stay as a backup.
+
 > **Update 2026-10-16:** the project is on Neon's **Launch** plan (paid, usage-based):
 > the free 100 CU-hour cap no longer applies, so running out can't take the app
 > down any more; compute is billed instead (25.5 CU-hours = $2.70 for Oct 1-16).

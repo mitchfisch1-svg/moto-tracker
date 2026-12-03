@@ -35,7 +35,7 @@ from .. import series_tables
 from ..names import fold, titlecase_name
 from ..config import get_database_url
 from ..notify import notify_work
-from .. import mockrace
+from .. import heartbeat, mockrace
 
 log = logging.getLogger("moto.api")
 
@@ -380,6 +380,9 @@ async def lifespan(app: FastAPI):
     )
     _pool.open()
     threading.Thread(target=_notify_loop, daemon=True, name="notify-loop").start()
+    if heartbeat.should_run():
+        threading.Thread(target=heartbeat.loop, args=(_race_window_open, warm_sessions),
+                         daemon=True, name="heartbeat").start()
     try:
         yield
     finally:
@@ -663,6 +666,13 @@ def health():
             # happened, which cost real confusion on 09-01.
             "commit": (os.environ.get("RENDER_GIT_COMMIT") or "")[:7] or None,
             "mock_race": mock}
+
+
+@app.get("/health/jobs")
+def health_jobs():
+    """When each pipeline last worked, and where it ran. Never the error text."""
+    return query("SELECT job, last_ok, last_by, started_at IS NOT NULL AS running, "
+                 "last_error IS NOT NULL AS failing FROM job_runs ORDER BY job")
 
 
 # --- race-day weather (open-meteo, free, no key) -----------------------------

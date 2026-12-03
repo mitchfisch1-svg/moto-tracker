@@ -32,7 +32,7 @@ API_REQUIREMENTS = {
 }
 # Ours, and each one must stay free of scraper dependencies.
 OUR_SLIM_MODULES = {"names", "config", "notify", "mockrace", "sessions", "series_tables",
-                    "db", "standings", "makes"}
+                    "db", "standings", "makes", "heartbeat"}
 
 
 def imported_modules(path):
@@ -78,6 +78,45 @@ def test_series_tables_is_safe_for_the_api_to_import():
 def test_makes_is_safe_for_the_api_to_import():
     mods = imported_modules(ROOT / "src" / "makes.py")
     assert mods <= {"re"}, f"src/makes.py must stay stdlib-only, imports {mods}"
+
+
+def test_heartbeat_is_safe_for_the_api_to_import():
+    mods = imported_modules(ROOT / "src" / "heartbeat.py")
+    allowed = {"logging", "os", "pathlib", "shutil", "subprocess", "sys", "time"}
+    assert mods <= allowed, f"src/heartbeat.py imports {mods - allowed}"
+
+
+def test_the_jobs_the_server_runs_have_what_they_import():
+    """heartbeat.py starts src.scheduler on the web service, whose packages are
+    requirements-api.txt: anything the jobs import must be in it."""
+    installed = {ln.split("#")[0].split("[")[0].strip().lower()
+                 for ln in (ROOT / "requirements-api.txt").read_text().splitlines()}
+    packages = {"feedparser": "feedparser", "rapidfuzz": "rapidfuzz", "bs4": "beautifulsoup4",
+                "requests": "requests", "psycopg": "psycopg", "dotenv": "python-dotenv",
+                "apscheduler": "apscheduler", "pdfplumber": "pdfplumber"}
+    seen, todo = set(), [ROOT / "src" / "scheduler.py"]
+    needed = set()
+    while todo:
+        path = todo.pop()
+        if path in seen or not path.exists():
+            continue
+        seen.add(path)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in tree.body:               # top level only: what an import costs
+            if isinstance(node, ast.Import):
+                needed.update(a.name.split(".")[0] for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and not node.level:
+                needed.add(node.module.split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                base = path.parent
+                for _ in range(node.level - 1):
+                    base = base.parent
+                parts = (node.module or "").split(".") if node.module else []
+                here = base.joinpath(*parts)
+                todo += [here.with_suffix(".py"), here / "__init__.py"]
+                todo += [here / f"{a.name}.py" for a in node.names]
+    missing = {p for m, p in packages.items() if m in needed and p not in installed}
+    assert not missing, f"the server's jobs import {missing}, not in requirements-api.txt"
 
 
 def test_every_third_party_import_in_the_api_is_installed_there():

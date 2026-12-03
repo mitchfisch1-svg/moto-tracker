@@ -1,5 +1,6 @@
-# Slim dependency set for the API web service only (no scrapers).
-# The scheduler / pipelines use the full requirements.txt instead.
+# What the web service installs. The API itself must not import the scrapers
+# (tests/test_api_deps.py); the last two are for the jobs src/heartbeat.py runs
+# beside it as separate processes.
 fastapi
 uvicorn[standard]
 psycopg[binary]
@@ -7,4 +8,5 @@ psycopg-pool
 python-dotenv
 requests
 beautifulsoup4
-
+feedparser
+rapidfuzz

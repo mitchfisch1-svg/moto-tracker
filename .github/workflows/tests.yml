@@ -24,7 +24,10 @@ jobs:
       # arrived (RapidFuzz): the job failed on every push from 09-12 to 10-08
       # and nobody saw it. That the API itself stays slim is checked by
       # tests/test_api_deps.py, which reads the import graph instead.
-      - run: pip install -r requirements.txt pytest
+      # httpx: the response-cache tests drive the API through its test client.
+      # Missing here, the job failed on all eight pushes from 10-16 to 11-30
+      # while every local run passed.
+      - run: pip install -r requirements.txt pytest httpx
       - run: python -m pytest tests/ -q
       - name: Tell Mitch's phone
         if: failure()
@@ -32,5 +35,5 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          [ -n "$NTFY_TOPIC" ] || exit 0
+          if [ -z "$NTFY_TOPIC" ]; then echo "::warning::NTFY_TOPIC is not set, so no phone was told"; exit 0; fi
           curl -s -H "Title: MXT tests failed" -H "Tags: x" -H "Click: $RUN_URL"             -d "The test suite failed on ${GITHUB_SHA::7}. Tap for the run."             "https://ntfy.sh/$NTFY_TOPIC" > /dev/null

@@ -523,6 +523,18 @@ def _one_make_per_team(cur, _http):
             for makes in teams.values() if len(makes) > 1]
 
 
+@check("the pipelines are running on time",
+       "GitHub ran the 'hourly' jobs two to four times a day for a month, and "
+       "the daily calendar refresh about once a week, and nothing noticed")
+def _jobs_on_time(cur, _http):
+    limits = {"news": 3, "results": 3, "schedule": 30}
+    cur.execute("SELECT job, extract(epoch FROM now() - last_ok) / 3600 FROM job_runs")
+    hours = {j: h for j, h in cur.fetchall()}
+    return [f"{j} last worked " + (f"{float(hours[j]):.1f} h ago" if hours.get(j) is not None
+                                   else "never") + f" (limit {lim} h)"
+            for j, lim in limits.items() if hours.get(j) is None or hours[j] > lim]
+
+
 @check("a round two days out has its TV times",
        "on 11-30 no 2027 round had any yet, and the calendar refreshed weekly: "
        "times posted after Jan 4 would have reached the app after A1")

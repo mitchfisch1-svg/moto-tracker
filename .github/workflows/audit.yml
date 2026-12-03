@@ -35,6 +35,24 @@ jobs:
         run: |
           if [ -z "$NTFY_TOPIC" ]; then echo "NTFY_TOPIC secret is not set"; exit 1; fi
           curl -sf -H "Title: MXT alerts: GitHub can reach you" -H "Tags: white_check_mark"             -d "Test from the audit job. Real alerts look like this when a data check fails."             "https://ntfy.sh/$NTFY_TOPIC" > /dev/null
+      # Not a secret's value, only whether it is there: the alert steps exit
+      # quietly without it, so a missing one looked the same as a quiet week.
+      - name: Can alerts reach a phone?
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          if [ -n "$NTFY_TOPIC" ]; then echo "::notice::phone alerts: NTFY_TOPIC is set";
+          else echo "::warning::phone alerts: NTFY_TOPIC is NOT set"; fi
+      # A push starts this job and Render's deploy together. On 11-30 a new
+      # check ran against the old server and failed for nothing.
+      - name: Wait for this commit to be live
+        if: github.event_name == 'push'
+        run: |
+          for i in $(seq 1 40); do
+            curl -s -m 20 https://moto-tracker-api.onrender.com/health | grep -q "\"commit\":\"${GITHUB_SHA::7}\"" && exit 0
+            sleep 15
+          done
+          echo "::warning::still not live after ten minutes; checking what is"
       - name: Check production invariants
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -52,7 +70,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           API_RUNS: ${{ github.api_url }}/repos/${{ github.repository }}/actions/workflows/audit.yml/runs?status=completed&per_page=1
         run: |
-          [ -n "$NTFY_TOPIC" ] || exit 0
+          if [ -z "$NTFY_TOPIC" ]; then echo "::warning::NTFY_TOPIC is not set, so no phone was told"; exit 0; fi
           prev=$(curl -s "$API_RUNS" | python3 -c "import json,sys; r=json.load(sys.stdin).get('workflow_runs') or [{}]; print(r[0].get('conclusion') or '')")
           hour=$(date -u +%H)
           if [ "$prev" = "failure" ] && [ $((10#$hour % 6)) -ne 0 ]; then exit 0; fi
