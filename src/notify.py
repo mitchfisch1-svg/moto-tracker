@@ -149,6 +149,22 @@ def _rider_results(cur):
         _mark(cur, key)
 
 
+def _race_listing(blocks):
+    """The TV listing for the race itself, not the show around it.
+
+    The schedule called it "Gate Drop" in 2026 and calls it "Race" in 2027.
+    Matching only the old name fell through to the first listing, which at the
+    Salt Lake City finale is a Peacock-only pre-race show: the reminder would
+    have left NBCSN out. The app picks its listing the same way (raceBroadcast).
+    """
+    blocks = blocks or []
+    for b in blocks:
+        label = (b.get("label") or "").strip().lower()
+        if label == "race" or "gate drop" in label:
+            return b
+    return blocks[0] if blocks else None
+
+
 def _gate_drop(cur):
     """~15-minute heads-up before a main race's gate drop (broadcast)."""
     cur.execute(
@@ -170,9 +186,7 @@ def _gate_drop(cur):
         providers = ""
         try:
             bc = json.loads(broadcast) if broadcast else None
-            gd = next((b for b in (bc or [])
-                       if "gate drop" in (b.get("label") or "").lower()),
-                      (bc or [None])[0])
+            gd = _race_listing(bc)
             if gd and gd.get("providers"):
                 providers = " · 📺 " + " · ".join(gd["providers"])
         except (TypeError, ValueError):
