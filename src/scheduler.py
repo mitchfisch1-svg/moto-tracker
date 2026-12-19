@@ -27,7 +27,7 @@ from .adapters.schedule_smx import ScheduleSMXAdapter
 from .db import get_connection
 from .notify import notify_work
 from .pipeline.run_results import resolve_missing_event_ids, select_events
-from .pipeline import sync_entry_lists, watch_moves
+from .pipeline import national_numbers, sync_entry_lists, watch_moves
 from . import series_tables
 from .standings import apply_official_standings, recompute_standings
 
@@ -314,6 +314,14 @@ def results_work():
             except Exception:
                 conn.rollback()
                 log.exception("moves: news scan failed; will retry next run")
+            # After the signings, which create season rows with no number.
+            try:
+                todo, _ = national_numbers.apply(conn)
+                if todo:
+                    log.info("numbers: %s rider(s) put on the AMA's number", len(todo))
+            except Exception:
+                conn.rollback()
+                log.exception("numbers: could not apply the AMA's list; will retry next run")
             # On its own, so a failed scan cannot hide it, and loud: it never
             # fired once in its first two days and nothing said so.
             try:

@@ -65,19 +65,38 @@ _REGION_W_RE = re.compile(r"250\s*(?:SX)?\s*W\b", re.I)
 
 
 # Provider logo filename fragment -> display name.
+# The first match names the channel, so NBCSN (cable) comes before NBC (free to
+# air): "logo-nbc" is also the start of "logo-nbcsn.png", and for ten 2027
+# broadcasts the app sent people to the wrong channel.
 PROVIDERS_BY_LOGO = {
     "peacock": "Peacock",
-    "logo-nbc": "NBC",
+    "nbcsn": "NBCSN",
     "cnbc": "CNBC",
+    "logo-nbc": "NBC",
     "logo-usa": "USA Network",
     "sirius": "SiriusXM",
     "logo-smx-vp": "SMX Video Pass",
 }
 
+# Live channels the series' page leaves off and the broadcaster lists: NBC has
+# the first two rounds of 2027 on NBCSN as well as Peacock. It agrees with the
+# series on every other round (checked 2026-12-19).
+# https://www.nbcsports.com/pressbox/press-releases/nbc-sports-and-the-smx-league-announce-2027-smx-world-championshiptm-media-schedule
+ALSO_LIVE_ON = {
+    datetime.date(2027, 1, 9): "NBCSN",
+    datetime.date(2027, 1, 16): "NBCSN",
+}
+
 _ET_TIME_RE = re.compile(r"(\d{1,2}(?::\d{2})?\s*[ap]\.?m\.?)\s*ET", re.I)
 
 
-def parse_broadcast(card):
+def provider_of(src):
+    """The channel a logo stands for, or None for one we do not know."""
+    src = (src or "").lower()
+    return next((name for frag, name in PROVIDERS_BY_LOGO.items() if frag in src), None)
+
+
+def parse_broadcast(card, event_date=None):
     """Extract US broadcast listings from an event card, as a JSON string.
 
     Returns e.g. '[{"label": "Gate Drop", "time_et": "1 p.m.",
@@ -99,10 +118,12 @@ def parse_broadcast(card):
         label = re.sub(r"^English only\s*\|?\s*", "", label, flags=re.I).strip()
         providers = []
         for img in opt.find_all("img"):
-            src = (img.get("src") or "").lower()
-            for frag, name in PROVIDERS_BY_LOGO.items():
-                if frag in src and name not in providers:
-                    providers.append(name)
+            name = provider_of(img.get("src"))
+            if name and name not in providers:
+                providers.append(name)
+        also = ALSO_LIVE_ON.get(event_date)
+        if also and "Peacock" in providers and also not in providers:
+            providers.append(also)      # the live windows: the encores are NBC's
         listings.append(
             {
                 "label": label or None,
@@ -202,7 +223,7 @@ class ScheduleSMXAdapter(BaseAdapter):
                     "round_int": round_int,
                     "round_label": round_label,
                     "region_250": parse_250_region(race_type),
-                    "broadcast": parse_broadcast(card),
+                    "broadcast": parse_broadcast(card, event_date),
                     "tickets_url": parse_tickets_url(card),
                     "venue": venue,
                     "city": city,

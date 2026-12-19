@@ -43,6 +43,7 @@ from src.config import get_database_url  # noqa: E402
 from src.api.main import (                               # noqa: E402
     _name_key, _overall_block_is_settled, _team_key)
 from src import series_tables                            # noqa: E402
+from src.pipeline import national_numbers                # noqa: E402
 
 API = os.environ.get("MXT_API", "https://moto-tracker-api.onrender.com")
 UA = {"User-Agent": "MotoTracker-audit/1.0"}
@@ -521,6 +522,15 @@ def _one_make_per_team(cur, _http):
             teams.setdefault(key, {}).setdefault(make, []).append(name)
     return ["; ".join(f"{m}: {', '.join(sorted(n))}" for m, n in sorted(makes.items()))
             for makes in teams.values() if len(makes) > 1]
+
+
+@check("every rider is on the AMA's number for the newest season",
+       "the 2027 list came out on 09-29 and 67 riders still showed their 2026 "
+       "number on 12-19")
+def _national_numbers(cur, _http):
+    season, todo, unmatched = national_numbers.check(cur)
+    return ([f"{name} should be #{number} for {season}" for _id, name, number, _row in todo]
+            + [f"on the list but not one rider here: {u}" for u in unmatched])
 
 
 @check("the pipelines are running on time",

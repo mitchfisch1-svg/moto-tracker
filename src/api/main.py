@@ -1433,8 +1433,9 @@ def _season_start(series, year):
 def _rider_preview(rider_id, info, standings_rows, seasons):
     """What is known of a rider's NEXT season before it has a result: the
     team and bike announced for it (or that none has been), whether he has
-    retired, and when his season starts. Nothing guessed: no number, class
-    or region until an entry list says so. None once the season has
+    retired, and when his season starts. Nothing guessed: the number is the
+    AMA's (src/pipeline/national_numbers.py), and there is no class or region
+    until an announcement or an entry list says so. None once the season has
     standings — from then it is an ordinary season on the page."""
     last = seasons[0] if seasons else None
     nxt = _upcoming_season(last)
@@ -4179,10 +4180,15 @@ def event(event_id: int):
     results = query(
         """
         SELECT sess.id AS session_id, sess.class, sess.label, res.position,
-               r.id AS rider_id, r.full_name, r.number, res.points, res.status
+               -- The number he raced THIS round under, not his latest.
+               r.id AS rider_id, r.full_name, COALESCE(rs.number, r.number) AS number,
+               res.points, res.status
         FROM sessions sess
+        JOIN events  e   ON e.id = sess.event_id
+        JOIN seasons se  ON se.id = e.season_id
         JOIN results res ON res.session_id = sess.id
         JOIN riders  r   ON r.id = res.rider_id
+        LEFT JOIN rider_seasons rs ON rs.rider_id = r.id AND rs.year = se.year
         WHERE sess.event_id = %s
         ORDER BY sess.id, res.position
         """,

@@ -130,14 +130,19 @@ def load_recap():
 
             cur.execute(
                 """
-                SELECT sess.class, sess.id, r.rider_id, ri.full_name, ri.number,
-                       ri.manufacturer, ri.headshot_url, r.position, r.points
+                SELECT sess.class, sess.id, r.rider_id, ri.full_name,
+                       COALESCE(rs.number, ri.number),
+                       COALESCE(rs.manufacturer, ri.manufacturer),
+                       ri.headshot_url, r.position, r.points
                 FROM sessions sess
                 JOIN results r ON r.session_id = sess.id
                 JOIN riders ri ON ri.id = r.rider_id
+                -- what he raced this round under, not his latest
+                LEFT JOIN rider_seasons rs ON rs.rider_id = ri.id
+                     AND rs.year = extract(year FROM %s::date)
                 WHERE sess.event_id = %s
                 """,
-                (eid,),
+                (date, eid),
             )
             rows = cur.fetchall()
 
