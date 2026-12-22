@@ -55,27 +55,74 @@ def due(now, last, racing):
     return jobs
 
 
-def free_mb():
-    """Memory left in this container, or None where that cannot be read."""
-    for limit, used in (("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
-                        ("/sys/fs/cgroup/memory/memory.limit_in_bytes",
-                         "/sys/fs/cgroup/memory/memory.usage_in_bytes")):
+# (limit, usage, stats, the stats that are file cache) for cgroup v2, then v1.
+_CGROUPS = (
+    ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current",
+     "/sys/fs/cgroup/memory.stat", ("active_file", "inactive_file")),
+    ("/sys/fs/cgroup/memory/memory.limit_in_bytes",
+     "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+     "/sys/fs/cgroup/memory/memory.stat", ("total_active_file", "total_inactive_file")),
+)
+_MB = 1024 * 1024
+
+
+def memory():
+    """{limit_mb, used_mb, cache_mb, free_mb} for this container, or None.
+
+    The container's usage counts the files the kernel keeps cached, and every
+    job reads the whole Python stack from disk, so the cache only grows. The
+    kernel hands it back the moment anything needs the room, so it is not used
+    memory. Counted as used, "free" creeps towards nothing with uptime — the
+    likeliest reason the server ran no job from about 12-22 03:00 UTC until a
+    deploy at 22:17 (no logs were at hand to prove it; /health now shows these
+    numbers and the last job that did not run, so the next one can be read).
+    """
+    for limit, used, stat, cache_keys in _CGROUPS:
         try:
             cap = pathlib.Path(limit).read_text().strip()
             now = int(pathlib.Path(used).read_text())
         except (OSError, ValueError):
             continue
         # "max", or a number in the exabytes, means no limit is set.
-        if cap.isdigit() and int(cap) < 1 << 40:
-            return (int(cap) - now) // (1024 * 1024)
+        if not (cap.isdigit() and int(cap) < 1 << 40):
+            continue
+        cache = 0
+        try:
+            for line in pathlib.Path(stat).read_text().splitlines():
+                key, _, value = line.partition(" ")
+                if key in cache_keys:
+                    cache += int(value)
+        except (OSError, ValueError):
+            cache = 0
+        cache = min(cache, now)
+        return {"limit_mb": int(cap) // _MB, "used_mb": now // _MB,
+                "cache_mb": cache // _MB, "free_mb": (int(cap) - now + cache) // _MB}
     return None
+
+
+def free_mb():
+    """Memory a job could have in this container, or None where unknown."""
+    m = memory()
+    return m["free_mb"] if m else None
+
+
+# The last time a job did not run cleanly, for /health: a skipped or killed job
+# leaves nothing in job_runs (it never gets to record an error), so without this
+# a stalled server looks exactly like a quiet one.
+last_problem = {}
+
+
+def _problem(job, what):
+    last_problem.clear()
+    last_problem.update(job=job, what=what, at=int(time.time()))
+    log.warning("heartbeat: %s %s", job, what)
 
 
 def run(job):
     """Run one job to completion. True when it exited cleanly."""
     left = free_mb()
     if left is not None and left < MIN_FREE_MB:
-        log.warning("heartbeat: skipping %s, only %s MB free", job, left)
+        _problem(job, f"skipped, only {left} MB free")
         return False
     cmd = [sys.executable, "-m", "src.scheduler", "--job", job]
     if shutil.which("nice"):
@@ -83,10 +130,11 @@ def run(job):
     try:
         code = subprocess.run(cmd, cwd=ROOT, timeout=JOB_LIMIT_S).returncode
     except subprocess.TimeoutExpired:
-        log.warning("heartbeat: %s took over %s s and was stopped", job, JOB_LIMIT_S)
+        _problem(job, f"took over {JOB_LIMIT_S} s and was stopped")
         return False
     if code:
-        log.warning("heartbeat: %s exited %s", job, code)
+        # -9 is the kernel's out-of-memory killer.
+        _problem(job, f"exited {code}")
     return code == 0
 
 

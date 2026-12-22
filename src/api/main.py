@@ -676,7 +676,13 @@ def health():
             # externally visible is indistinguishable from one that never
             # happened, which cost real confusion on 09-01.
             "commit": (os.environ.get("RENDER_GIT_COMMIT") or "")[:7] or None,
-            "mock_race": mock}
+            "mock_race": mock,
+            # The server's own job runner: its memory as the skip check sees
+            # it, and the last job that did not run cleanly. A skipped or killed
+            # job records nothing in /health/jobs, so this is the only place a
+            # stall shows from outside.
+            "jobs_runner": {"memory": heartbeat.memory(),
+                            "last_problem": dict(heartbeat.last_problem) or None}}
 
 
 @app.get("/health/jobs")

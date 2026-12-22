@@ -177,3 +177,62 @@ def test_no_topic_is_an_error_on_github_and_quiet_elsewhere(monkeypatch):
         watch_moves.alert_stuck(None)
     monkeypatch.delenv("GITHUB_ACTIONS")
     assert watch_moves.alert_stuck(None) == 0
+
+
+def _cgroup(tmp_path, monkeypatch, limit, used, stat):
+    (tmp_path / "max").write_text(limit)
+    (tmp_path / "current").write_text(str(used))
+    (tmp_path / "stat").write_text(stat)
+    monkeypatch.setattr(heartbeat, "_CGROUPS", (
+        (str(tmp_path / "max"), str(tmp_path / "current"), str(tmp_path / "stat"),
+         ("active_file", "inactive_file")),))
+
+
+MB = 1024 * 1024
+
+
+def test_cached_files_are_not_used_memory(tmp_path, monkeypatch):
+    # 512 MB container, 480 MB "used" of which 300 MB is file cache: a job has
+    # 332 MB, not 32 MB (the likely reason the server ran nothing on 12-22).
+    _cgroup(tmp_path, monkeypatch, str(512 * MB), 480 * MB,
+            f"anon {170 * MB}\nfile {300 * MB}\nactive_file {120 * MB}\n"
+            f"inactive_file {180 * MB}\nfile_mapped {10 * MB}\n")
+    assert heartbeat.memory() == {"limit_mb": 512, "used_mb": 480,
+                                  "cache_mb": 300, "free_mb": 332}
+    assert heartbeat.free_mb() == 332
+
+
+def test_real_memory_pressure_still_skips(tmp_path, monkeypatch):
+    _cgroup(tmp_path, monkeypatch, str(512 * MB), 500 * MB,
+            f"active_file {10 * MB}\ninactive_file {5 * MB}\n")
+    assert heartbeat.free_mb() == 27
+    started = []
+    monkeypatch.setattr(heartbeat.subprocess, "run", lambda *a, **k: started.append(a))
+    assert heartbeat.run("results") is False and started == []
+    assert heartbeat.last_problem["job"] == "results"
+    assert heartbeat.last_problem["what"] == "skipped, only 27 MB free"
+
+
+def test_no_limit_or_no_stats(tmp_path, monkeypatch):
+    _cgroup(tmp_path, monkeypatch, "max", 100 * MB, "")
+    assert heartbeat.memory() is None
+    _cgroup(tmp_path, monkeypatch, str(512 * MB), 100 * MB, "garbage line\n")
+    assert heartbeat.free_mb() == 412
+
+
+def test_a_killed_job_is_on_record(monkeypatch):
+    class Done:
+        returncode = -9
+    monkeypatch.setattr(heartbeat, "free_mb", lambda: None)
+    monkeypatch.setattr(heartbeat.subprocess, "run", lambda *a, **k: Done())
+    assert heartbeat.run("audit") is False
+    assert heartbeat.last_problem["what"] == "exited -9"
+
+
+def test_health_shows_the_job_runner(monkeypatch):
+    from src.api import main
+    monkeypatch.setattr(main, "query", lambda *a, **k: [{"?column?": 1}])
+    monkeypatch.setattr(heartbeat, "memory", lambda: {"free_mb": 300})
+    heartbeat.last_problem.clear()
+    body = main.health()
+    assert body["jobs_runner"] == {"memory": {"free_mb": 300}, "last_problem": None}
