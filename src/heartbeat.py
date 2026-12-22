@@ -110,6 +110,9 @@ def free_mb():
 # leaves nothing in job_runs (it never gets to record an error), so without this
 # a stalled server looks exactly like a quiet one.
 last_problem = {}
+# When the loop last went round (every TICK_S). Old means the thread is stuck
+# or gone, which no job record and no memory reading would show.
+last_tick = {}
 
 
 def _problem(job, what):
@@ -144,6 +147,7 @@ def loop(race_window_open, warm):
     time.sleep(BOOT_WAIT_S)        # let a deploy finish coming up first
     last = {}
     while True:
+        last_tick["at"] = int(time.time())
         try:
             racing = race_window_open()
             for job in due(time.time(), last, racing):

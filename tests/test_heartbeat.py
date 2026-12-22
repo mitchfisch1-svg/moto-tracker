@@ -234,5 +234,25 @@ def test_health_shows_the_job_runner(monkeypatch):
     monkeypatch.setattr(main, "query", lambda *a, **k: [{"?column?": 1}])
     monkeypatch.setattr(heartbeat, "memory", lambda: {"free_mb": 300})
     heartbeat.last_problem.clear()
-    body = main.health()
-    assert body["jobs_runner"] == {"memory": {"free_mb": 300}, "last_problem": None}
+    monkeypatch.setattr(heartbeat, "last_tick", {"at": main.time.time() - 12})
+    runner = main.health()["jobs_runner"]
+    assert runner["memory"] == {"free_mb": 300} and runner["last_problem"] is None
+    assert 11 <= runner["runner_tick_s"] <= 14
+    assert "alerts_tick_s" in runner
+
+
+def test_the_loop_marks_each_pass(monkeypatch):
+    class Stop(BaseException):
+        pass
+
+    def nap(seconds):
+        if seconds == heartbeat.TICK_S:
+            raise Stop
+    monkeypatch.setattr(heartbeat.time, "sleep", nap)
+    monkeypatch.setattr(heartbeat, "due", lambda *a: [])
+    heartbeat.last_tick.clear()
+    try:
+        heartbeat.loop(lambda: False, lambda: None)
+    except Stop:
+        pass
+    assert abs(heartbeat.last_tick["at"] - heartbeat.time.time()) < 5

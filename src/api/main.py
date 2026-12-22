@@ -335,6 +335,9 @@ def _moto_gate_alerts():
         pass   # never let an alert failure disturb the loop
 
 
+_notify_tick = {}      # when _notify_loop last went round, for /health
+
+
 def _notify_loop():
     """Every notification the app sends comes from this one thread.
 
@@ -345,6 +348,7 @@ def _notify_loop():
     swallowed, and why the window check is inside the guard too.
     """
     while True:
+        _notify_tick["at"] = time.time()
         live_now = False
         due_in = None
         try:
@@ -682,7 +686,17 @@ def health():
             # job records nothing in /health/jobs, so this is the only place a
             # stall shows from outside.
             "jobs_runner": {"memory": heartbeat.memory(),
-                            "last_problem": dict(heartbeat.last_problem) or None}}
+                            "last_problem": dict(heartbeat.last_problem) or None,
+                            # Seconds since each loop last went round: the job
+                            # runner every 30 s, the alerts loop every 60 s on
+                            # race day and hourly otherwise. Far past that =
+                            # stuck. None = not running here.
+                            "runner_tick_s": _ago(heartbeat.last_tick.get("at")),
+                            "alerts_tick_s": _ago(_notify_tick.get("at"))}}
+
+
+def _ago(t):
+    return int(time.time() - t) if t else None
 
 
 @app.get("/health/jobs")
