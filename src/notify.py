@@ -14,6 +14,7 @@ happened.
 import datetime
 import json
 import logging
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -277,8 +278,113 @@ def _rider_news(cur):
         _mark(cur, key)
 
 
+# --- one-off announcements ---------------------------------------------------
+# A message to every phone, once, a set time before a race. The race is found by
+# series and date rather than by id, so a rebuilt schedule row still matches,
+# and the send time comes from the race's own start, so a moved start moves it.
+_ANNOUNCEMENTS = (
+    {
+        "key": "announce:2027-season",
+        "series": "SX",
+        "date": datetime.date(2027, 1, 9),          # A1, Angel Stadium
+        "lead": datetime.timedelta(hours=24),
+        "title": "🏁 The 2027 season starts tomorrow",
+        "body": "Supercross Round 1: {venue}, {city}, {when}. "
+                "Find out more and follow along in the MXT app.",
+    },
+)
+# A late send is fine for a while, but not so late that "tomorrow" stops being
+# true: a server that was down at the time must not send it on race day.
+_ANNOUNCE_GRACE = datetime.timedelta(hours=3)
+# Expo down at the moment it is due: try again this soon, inside the grace.
+_ANNOUNCE_RETRY_S = 60
+_EASTERN = ZoneInfo("America/New_York")
+
+
+def _announcement_race(cur, a):
+    """(start_utc, venue, city) of the announcement's race, or None."""
+    cur.execute(
+        """
+        SELECT e.start_time_utc, e.venue, e.city
+        FROM events e
+        JOIN seasons se ON se.id = e.season_id
+        JOIN series s ON s.id = se.series_id
+        WHERE s.abbrev = %s AND e.event_date = %s
+          AND e.start_time_utc IS NOT NULL
+        ORDER BY e.start_time_utc
+        LIMIT 1
+        """,
+        (a["series"], a["date"]),
+    )
+    return cur.fetchone()
+
+
+def _announcement_body(a, start, venue, city):
+    t = start.astimezone(_EASTERN)
+    when = f"{t:%A} {t.hour % 12 or 12}:{t:%M} {t:%p} ET"
+    return a["body"].format(venue=venue, city=city, when=when)
+
+
+def _announcements(now=None):
+    """Send any announcement now due. Returns seconds until one next is, or None.
+
+    Its own connection, opened after the triggers have committed, because the
+    claim has to be committed BEFORE the send: a crash, a restart or the CI
+    backup can then at worst lose the message, never send it twice to every
+    phone. (The triggers mark after sending, inside one transaction, so a
+    failure later in the pass would roll the mark back and resend.)
+    """
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    next_in = None
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            for a in _ANNOUNCEMENTS:
+                if _seen(cur, a["key"]):
+                    continue
+                race = _announcement_race(cur, a)
+                if not race:
+                    continue
+                start, venue, city = race
+                at = start - a["lead"]
+                if now < at:
+                    wait = (at - now).total_seconds()
+                    next_in = wait if next_in is None else min(next_in, wait)
+                    continue
+                if now >= at + _ANNOUNCE_GRACE:
+                    continue                      # too late to be true now
+                cur.execute(
+                    """
+                    INSERT INTO push_sent (key, value, sent_at)
+                    VALUES (%s, 'sending', now())
+                    ON CONFLICT (key) DO NOTHING
+                    RETURNING key
+                    """,
+                    (a["key"],),
+                )
+                if cur.fetchone() is None:
+                    continue                      # another runner has it
+                conn.commit()
+                # Under the race start reminders toggle: anyone who turned
+                # those off has said they don't want to hear about races.
+                tokens = _all_tokens(cur, 'gate')
+                sent = send_push(tokens, a["title"],
+                                 _announcement_body(a, start, venue, city),
+                                 {"type": "gate"})     # opens Race Day
+                if tokens and not sent:
+                    cur.execute("DELETE FROM push_sent WHERE key = %s", (a["key"],))
+                    next_in = _ANNOUNCE_RETRY_S if next_in is None \
+                        else min(next_in, _ANNOUNCE_RETRY_S)
+                    log.warning("notify: %s did not go out; retrying", a["key"])
+                else:
+                    _mark(cur, a["key"], f"sent to {sent} of {len(tokens)}")
+                    log.info("notify: %s sent to %s phones", a["key"], sent)
+                conn.commit()
+    return next_in
+
+
 def notify_work():
-    """Run every trigger once.
+    """Run every trigger once. Returns seconds until an announcement is due,
+    or None, so the API's loop can wake for it instead of up to an hour late.
 
     Called every 60s by a background loop in the API (the always-warm Render
     process) and every 5 min by CI as a backup. A session-scoped advisory lock
@@ -292,10 +398,16 @@ def notify_work():
             cur.execute("SELECT pg_try_advisory_lock(981234567)")
             if not cur.fetchone()[0]:
                 log.info("notify: another runner holds the lock; skipping")
-                return
+                return None
             _gate_drop(cur)
             _rider_results(cur)
             _championship(cur)
             _rider_news(cur)
             _mark(cur, "heartbeat")
+    due_in = None
+    try:
+        due_in = _announcements()
+    except Exception:
+        log.exception("notify: announcements failed")
     log.info("notify: done")
+    return due_in

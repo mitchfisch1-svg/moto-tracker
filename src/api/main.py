@@ -346,12 +346,13 @@ def _notify_loop():
     """
     while True:
         live_now = False
+        due_in = None
         try:
             live_now = _race_window_open()
         except Exception:
             log.exception("notify: race-window check failed")
         try:
-            notify_work()
+            due_in = notify_work()
         except Exception:
             log.exception("notify: trigger pass failed")
         if live_now:
@@ -364,7 +365,17 @@ def _notify_loop():
         # News alerts still go out when the paddock is quiet, just on the slow
         # cadence — the longer sleep is what lets the compute idle out between
         # checks instead of being poked every minute all week.
-        time.sleep(_NOTIFY_INTERVAL_S if live_now else _NOTIFY_IDLE_INTERVAL_S)
+        time.sleep(_notify_wait(live_now, due_in))
+
+
+def _notify_wait(live_now, due_in):
+    """Seconds until the next pass: the usual cadence, or sooner when a one-off
+    announcement falls due first (the hourly idle pass would send it up to an
+    hour late). Two seconds past the time, so the pass finds it due."""
+    wait = _NOTIFY_INTERVAL_S if live_now else _NOTIFY_IDLE_INTERVAL_S
+    if due_in is not None:
+        wait = min(wait, max(5, due_in + 2))
+    return wait
 
 
 @asynccontextmanager
